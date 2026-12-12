@@ -29,3 +29,6 @@ benchmark/*.png
 .ipynb_checkpoints/
 .vscode/
 .idea/
+.gemini/
+DESIGN.md
+PLAN.md

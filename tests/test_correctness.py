@@ -4,7 +4,7 @@ Comprehensive correctness and regression test suite for Gated DeltaNet-2 CUDA ke
 Covers three verification suites aligned with the GDN-2 Turing (SM75) kernel stack:
   1. Varlen Forward & Backward Kernels:
      - Raw Block Ops (RMSNorm, Residual+RMSNorm, SwiGLU, ResidualAdd) & `is_training=False == True`
-     - Raw `proj_conv_prep_fwd/bwd`, `chunk_wy`, `chunk_scan`, `output_combine` & `deltablock_fwd/bwd`
+     - Raw `proj_conv_prep_fwd/bwd`, `chunk_ut_fwd/bwd`, `chunk_scan`, `output_combine` & `deltablock_fwd/bwd`
      - Mandatory Cross-Check: Chunkwise (CUDA & PyTorch) == Exact Token-by-Token Recurrence (FP32)
      - Full `apply_deltablock` across GQA ratios, Option 5A PreNorm SwiGLU (`hidden_dim=None` vs `!=None`),
        `beta_guard`, `allow_neg_eigval`, FP32 state + FP16 conv_state gradients, zero-len & tiny seqs
@@ -320,6 +320,157 @@ def _ref_proj_conv_prep(
     return q_h, k_h, v_h, b_h, w_h, G_h, cs_out
 
 
+def _ref_chunk_ut_fwd_bwd(
+    k_h: torch.Tensor,
+    v_h: torch.Tensor,
+    b_eff_h: torch.Tensor,
+    w_h: torch.Tensor,
+    G_log2_h: torch.Tensor,
+    S_list: torch.Tensor,
+    dR_total: torch.Tensor,
+    R_list: torch.Tensor,
+    dS_next_list: torch.Tensor,
+    dk_ext: torch.Tensor,
+    dG_ext: torch.Tensor,
+    cu: List[int],
+    chunk_size: int = 64,
+    dtype: torch.dtype = torch.float32,
+    run_backward: bool = True,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+]:
+    """PyTorch reference for chunk_ut_fwd and chunk_ut_bwd over packed varlen sequences."""
+    device = k_h.device
+    H_kv, total_L, D = k_h.shape
+    B = len(cu) - 1
+
+    chunk_slices: List[Tuple[int, int, int]] = []
+    for b_idx in range(B):
+        s, e = int(cu[b_idx]), int(cu[b_idx + 1])
+        Lb = e - s
+        if Lb <= 0:
+            continue
+        n_c = (Lb + chunk_size - 1) // chunk_size
+        for c_loc in range(n_c):
+            cs = s + c_loc * chunk_size
+            vlen = min(chunk_size, e - cs)
+            chunk_slices.append((cs, cs + vlen, vlen))
+
+    num_chunks = len(chunk_slices)
+    if num_chunks == 0 or total_L == 0:
+        empty_c = torch.empty(H_kv, 0, chunk_size, D, device=device, dtype=torch.float32)
+        empty_g = (
+            torch.zeros(H_kv, 0, D, device=device, dtype=torch.float32)
+            if run_backward
+            else None
+        )
+        grads = (empty_g, empty_g, empty_g, empty_g, empty_g) if run_backward else None
+        return empty_c, empty_c, empty_c, grads
+
+    k_var = k_h.to(dtype).detach().requires_grad_(run_backward)
+    v_var = v_h.to(dtype).detach().requires_grad_(run_backward)
+    b_var = b_eff_h.to(dtype).detach().requires_grad_(run_backward)
+    w_var = w_h.to(dtype).detach().requires_grad_(run_backward)
+    G_nat_var = (G_log2_h.float() * math.log(2.0)).detach().requires_grad_(run_backward)
+
+    tril = torch.tril(
+        torch.ones(chunk_size, chunk_size, device=device, dtype=torch.bool),
+        diagonal=-1,
+    )
+    eye = torch.eye(chunk_size, device=device, dtype=torch.float32).unsqueeze(0)
+
+    Y_list, U_list, A_list = [], [], []
+    total_loss = torch.zeros((), device=device, dtype=torch.float32)
+
+    for c_idx, (cs, ce, vlen) in enumerate(chunk_slices):
+        valid_rows = torch.arange(chunk_size, device=device) < vlen
+        pad_len = chunk_size - vlen
+
+        def _pad_chunk(t: torch.Tensor) -> torch.Tensor:
+            sl = t[:, cs:ce, :]
+            if pad_len > 0:
+                zeros = torch.zeros(H_kv, pad_len, D, device=device, dtype=sl.dtype)
+                return torch.cat([sl, zeros], dim=1)
+            return sl
+
+        kc = _pad_chunk(k_var).float()
+        vc = _pad_chunk(v_var).float()
+        bc = _pad_chunk(b_var).float()
+        wc = _pad_chunk(w_var).float()
+        Gc = _pad_chunk(G_nat_var).float()
+
+        ec = bc * kc
+        mask_ij = tril & valid_rows.unsqueeze(1) & valid_rows.unsqueeze(0)
+        G_diff = torch.where(
+            mask_ij.view(1, chunk_size, chunk_size, 1),
+            Gc.unsqueeze(2) - Gc.unsqueeze(1),
+            0.0,
+        )
+        decay_ij = torch.exp(G_diff) * mask_ij.view(1, chunk_size, chunk_size, 1).float()
+        T_c = torch.einsum("hid,hjd,hijd->hij", ec, kc, decay_ij)
+
+        A_c = torch.linalg.solve_triangular(
+            eye + T_c, eye.expand(H_kv, -1, -1), upper=False, unitriangular=True
+        )
+        e_bar = (ec * torch.exp(Gc)) * valid_rows.view(1, chunk_size, 1).float()
+        z_c = (wc * vc) * valid_rows.view(1, chunk_size, 1).float()
+
+        Y_c = torch.matmul(A_c, e_bar)
+        U_c = torch.matmul(A_c, z_c)
+        Y_list.append(Y_c)
+        U_list.append(U_c)
+        A_list.append(A_c)
+
+        if run_backward:
+            Sc = S_list[:, c_idx, :, :].float()
+            dRc = dR_total[:, c_idx, :, :].float()
+            Rc = R_list[:, c_idx, :, :].float()
+            dSnc = dS_next_list[:, c_idx, :, :].float()
+
+            R_from_UY = U_c - torch.matmul(Y_c, Sc.transpose(-1, -2))
+            G_last = Gc[:, vlen - 1, :]
+            G_tail_diff = torch.where(
+                valid_rows.view(1, chunk_size, 1),
+                G_last.unsqueeze(1) - Gc,
+                0.0,
+            )
+            k_tail = kc * torch.exp(G_tail_diff) * valid_rows.view(1, chunk_size, 1).float()
+            S_next_from_R = Sc * torch.exp(G_last).unsqueeze(1) + torch.matmul(
+                Rc.transpose(-1, -2), k_tail
+            )
+
+            total_loss = (
+                total_loss
+                + (R_from_UY * dRc).sum()
+                + (S_next_from_R * dSnc).sum()
+                + (k_var[:, cs:ce, :].float() * dk_ext[:, cs:ce, :].float()).sum()
+                + (G_nat_var[:, cs:ce, :].float() * dG_ext[:, cs:ce, :].float()).sum()
+            )
+
+    Y_out = torch.stack(Y_list, dim=1)
+    U_out = torch.stack(U_list, dim=1)
+    A_out = torch.stack(A_list, dim=1)
+    if not run_backward:
+        return Y_out, U_out, A_out, None
+
+    total_loss.backward()
+    return (
+        Y_out,
+        U_out,
+        A_out,
+        (
+            k_var.grad.detach(),
+            v_var.grad.detach(),
+            b_var.grad.detach(),
+            w_var.grad.detach(),
+            G_nat_var.grad.detach(),
+        ),
+    )
+
+
 # ===========================================================================
 # SUITE 1: Varlen Forward & Backward Kernels
 # ===========================================================================
@@ -530,6 +681,155 @@ def test_varlen_fwd_bwd_kernels(
     _dual_check(failures, tag_pc, "d_A_log", dA_k, dAb, dAt, use_ratio=False)
     _dual_check(failures, tag_pc, "d_dt_bias", ddt_k, ddtb, ddtt, use_ratio=False)
     _dual_check(failures, tag_pc, "d_past_conv_state", dpcs_k, dpcsb, dpcst, use_ratio=False)
+
+    # -----------------------------------------------------------------------
+    # 1B.5: Direct `chunk_ut_fwd` & `chunk_ut_bwd` Unit Tests & Edge Cases
+    # -----------------------------------------------------------------------
+    ut_cases: List[Tuple[str, List[int]]] = [
+        ("empty_batch", [0, 0]),
+        ("mixed_empty", [0, 17, 0, 64]),
+        ("single_token", [1]),
+        ("partial_last", [17, 63, 65, 129]),
+    ]
+    if not quick:
+        ut_cases.append(
+            ("many_short", [1, 2, 7, 15, 16, 17, 31, 32, 33, 48, 49, 63, 64, 65])
+        )
+
+    H_ut, D_ut = 4, 64
+    for cname, seqlens_ut in ut_cases:
+        tag_ut = f"[train/chunk_ut] {cname} seqlens={seqlens_ut}"
+        print(f"\n  {tag_ut}")
+        cu_ut, _ = make_cu_seqlens(seqlens_ut, device)
+        cu_list_ut = seqlens_to_cu(seqlens_ut)
+        L_ut = sum(seqlens_ut)
+
+        k_ut = (torch.randn(H_ut, L_ut, D_ut, device=device) * 0.3).half().contiguous()
+        v_ut = (torch.randn(H_ut, L_ut, D_ut, device=device) * 0.4).half().contiguous()
+        b_ut = torch.sigmoid(torch.randn(H_ut, L_ut, D_ut, device=device)).half().contiguous()
+        w_ut = torch.sigmoid(torch.randn(H_ut, L_ut, D_ut, device=device)).half().contiguous()
+
+        # Construct chunk-local non-increasing G_log2_h matching proj_conv_prep_fwd
+        if L_ut > 0:
+            g_step = -F.softplus(torch.randn(H_ut, L_ut, D_ut, device=device, dtype=torch.float32) - 1.5)
+            g_chunks_ut = []
+            for b_idx in range(len(seqlens_ut)):
+                s_b, e_b = cu_list_ut[b_idx], cu_list_ut[b_idx + 1]
+                Lb = e_b - s_b
+                if Lb <= 0:
+                    continue
+                n_cb = (Lb + 63) // 64
+                Lp_b = n_cb * 64
+                gb = g_step[:, s_b:e_b, :]
+                if Lp_b > Lb:
+                    gb = torch.cat([gb, torch.zeros(H_ut, Lp_b - Lb, D_ut, device=device)], dim=1)
+                gb = gb.view(H_ut, n_cb, 64, D_ut).cumsum(dim=2).view(H_ut, Lp_b, D_ut)[:, :Lb, :]
+                g_chunks_ut.append(gb)
+            G_ut = torch.cat(g_chunks_ut, dim=1).contiguous()
+        else:
+            G_ut = torch.empty(H_ut, 0, D_ut, device=device, dtype=torch.float32)
+
+        Yk_tr, Uk_tr, Ak_tr = custom_ops.chunk_ut_fwd(k_ut, v_ut, b_ut, w_ut, G_ut, cu_ut, 64, True)
+        Yk_ev, Uk_ev, Ak_ev = custom_ops.chunk_ut_fwd(k_ut, v_ut, b_ut, w_ut, G_ut, cu_ut, 64, False)
+        _record(
+            failures,
+            tag_ut,
+            "is_training=False == True & empty A",
+            torch.equal(Yk_tr, Yk_ev) and torch.equal(Uk_tr, Uk_ev) and Ak_ev.numel() == 0,
+        )
+
+        num_chunks_ut = Yk_tr.shape[1]
+        S_ut = (torch.randn(H_ut, num_chunks_ut, D_ut, D_ut, device=device) * 0.2).float().contiguous()
+        dR_ut = (torch.randn(H_ut, num_chunks_ut, 64, D_ut, device=device) * 0.3).half().contiguous()
+        R_ut = (torch.randn(H_ut, num_chunks_ut, 64, D_ut, device=device) * 0.3).half().contiguous()
+        dSn_ut = (torch.randn(H_ut, num_chunks_ut, D_ut, D_ut, device=device) * 0.2).float().contiguous()
+        dk_ext_ut = (torch.randn(H_ut, L_ut, D_ut, device=device) * 0.2).half().contiguous()
+        dG_ext_ut = (torch.randn(H_ut, L_ut, D_ut, device=device) * 0.2).float().contiguous()
+
+        dk_k, dv_k, db_k, dw_k, dG_k = custom_ops.chunk_ut_bwd(
+            dR_ut, R_ut, S_ut, dSn_ut, Ak_tr, k_ut, v_ut, b_ut, w_ut, G_ut,
+            dk_ext_ut, dG_ext_ut, cu_ut, 64,
+        )
+
+        if L_ut == 0:
+            shape_ok = (
+                Yk_tr.shape == (H_ut, 0, 64, 64)
+                and Uk_tr.shape == (H_ut, 0, 64, 64)
+                and Ak_tr.shape == (H_ut, 0, 64, 64)
+                and all(t.shape == (H_ut, 0, D_ut) and t.numel() == 0 for t in (dk_k, dv_k, db_k, dw_k, dG_k))
+            )
+            _record(failures, tag_ut, "total_L=0 shapes", shape_ok)
+            continue
+
+        _print_table_header("fp32")
+        Yt, Ut, At, grads_t = _ref_chunk_ut_fwd_bwd(
+            k_ut, v_ut, b_ut, w_ut, G_ut, S_ut, dR_ut, R_ut, dSn_ut, dk_ext_ut, dG_ext_ut,
+            cu_list_ut, 64, dtype=torch.float32, run_backward=True,
+        )
+        Yb, Ub, Ab, grads_b = _ref_chunk_ut_fwd_bwd(
+            k_ut, v_ut, b_ut, w_ut, G_ut, S_ut, dR_ut, R_ut, dSn_ut, dk_ext_ut, dG_ext_ut,
+            cu_list_ut, 64, dtype=torch.float16, run_backward=True,
+        )
+        _dual_check(failures, tag_ut, "Y", Yk_tr, Yb, Yt, lead_dims=2)
+        _dual_check(failures, tag_ut, "U", Uk_tr, Ub, Ut, lead_dims=2)
+        _dual_check(failures, tag_ut, "A", Ak_tr, Ab, At, lead_dims=2)
+
+        assert grads_t is not None and grads_b is not None
+        for gname, gk, gb, gt in zip(
+            ("dk_h", "dv_h", "db_h", "dw_h", "dG_h"),
+            (dk_k, dv_k, db_k, dw_k, dG_k),
+            grads_b,
+            grads_t,
+        ):
+            _dual_check(failures, tag_ut, gname, gk, gb, gt, use_ratio=False)
+
+    # Padding mask vs varlen packed equivalence (both direct chunk_ut and DeltaBlock)
+    pm_seqlens = [0, 17, 63, 65]
+    tag_pm = f"[train/chunk_ut] padding_mask vs varlen seqlens={pm_seqlens}"
+    print(f"\n  {tag_pm}")
+    x_pm_pad, x_pm_var, mask_pm, cu_pm = make_varlen_inputs(pm_seqlens, 256, scale=0.4, device=device)
+    B_pm, Lmax_pm = mask_pm.shape
+    k_pm_pad = (torch.randn(B_pm, Lmax_pm, H_ut, D_ut, device=device) * 0.3).half()
+    v_pm_pad = (torch.randn(B_pm, Lmax_pm, H_ut, D_ut, device=device) * 0.4).half()
+    b_pm_pad = torch.sigmoid(torch.randn(B_pm, Lmax_pm, H_ut, D_ut, device=device)).half()
+    w_pm_pad = torch.sigmoid(torch.randn(B_pm, Lmax_pm, H_ut, D_ut, device=device)).half()
+    g_pm_raw = -F.softplus(torch.randn(B_pm, Lmax_pm, H_ut, D_ut, device=device, dtype=torch.float32) - 1.5)
+    g_pm_raw = g_pm_raw * mask_pm.view(B_pm, Lmax_pm, 1, 1).float()
+    n_c_pm = (Lmax_pm + 63) // 64
+    pad_pm = n_c_pm * 64 - Lmax_pm
+    g_pm_p = F.pad(g_pm_raw, (0, 0, 0, 0, 0, pad_pm)) if pad_pm > 0 else g_pm_raw
+    G_pm_pad = g_pm_p.view(B_pm, n_c_pm, 64, H_ut, D_ut).cumsum(dim=2).view(B_pm, n_c_pm * 64, H_ut, D_ut)[:, :Lmax_pm]
+
+    k_pm_var = k_pm_pad[mask_pm].transpose(0, 1).contiguous()
+    v_pm_var = v_pm_pad[mask_pm].transpose(0, 1).contiguous()
+    b_pm_var = b_pm_pad[mask_pm].transpose(0, 1).contiguous()
+    w_pm_var = w_pm_pad[mask_pm].transpose(0, 1).contiguous()
+    G_pm_var = G_pm_pad[mask_pm].transpose(0, 1).contiguous()
+
+    Yp_k, Up_k, Ap_k = custom_ops.chunk_ut_fwd(k_pm_var, v_pm_var, b_pm_var, w_pm_var, G_pm_var, cu_pm, 64, True)
+    Yp_t, Up_t, Ap_t, _ = _ref_chunk_ut_fwd_bwd(
+        k_pm_var, v_pm_var, b_pm_var, w_pm_var, G_pm_var,
+        torch.empty(0, device=device), torch.empty(0, device=device),
+        torch.empty(0, device=device), torch.empty(0, device=device),
+        torch.empty(0, device=device), torch.empty(0, device=device),
+        seqlens_to_cu(pm_seqlens), 64, dtype=torch.float32, run_backward=False,
+    )
+    _dual_check(failures, tag_pm, "packed Y vs ref", Yp_k, None, Yp_t, lead_dims=2)
+    _dual_check(failures, tag_pm, "packed U vs ref", Up_k, None, Up_t, lead_dims=2)
+
+    m16_pm, _ = _build_model_pair(256, 8, 4, None, device)
+    m16_pm.eval()
+    with torch.no_grad():
+        y_pm_pad, fs_pm_pad, cs_pm_pad = m16_pm(x_pm_pad, padding_mask=mask_pm, use_kernel=True)
+        y_pm_var, fs_pm_var, cs_pm_var = m16_pm(x_pm_var, cu_seqlens=cu_pm, use_kernel=True)
+    _record(
+        failures,
+        tag_pm,
+        "DeltaBlock padding_mask == varlen",
+        torch.allclose(y_pm_pad[mask_pm], y_pm_var, atol=1e-3, rtol=1e-3)
+        and torch.allclose(fs_pm_pad, fs_pm_var, atol=1e-4, rtol=1e-4)
+        and torch.allclose(cs_pm_pad, cs_pm_var, atol=1e-3, rtol=1e-3),
+    )
 
     # -----------------------------------------------------------------------
     # 1C: MANDATORY CROSS-CHECK: Chunkwise (CUDA & PyTorch) == Token-by-Token Recurrence (FP32)

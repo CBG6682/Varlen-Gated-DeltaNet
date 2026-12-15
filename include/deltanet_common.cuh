@@ -225,6 +225,57 @@ __device__ __forceinline__ void quad_transpose_4x4_u32(
         v1 = r3;
     }
 }
+
+// Convert 2 coalesced 128-bit FP32 loads (tile 16x32) across an 8-lane octet to contiguous col_base[0..7] per thread.
+// Must be called with all 32 warp lanes converged (0xffffffff).
+__device__ __forceinline__ void octet_f32_coalesced_to_col8(
+    const float in_n0[4],
+    const float in_n1[4],
+    float out_col8[8],
+    int lane_id
+) {
+    int c = lane_id & 7;
+    int oct_base = lane_id & ~7;
+    int src0 = oct_base + ((c & 3) * 2);
+    int src1 = src0 + 1;
+
+    #pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        float a0 = __shfl_sync(0xffffffff, in_n0[v], src0);
+        float b0 = __shfl_sync(0xffffffff, in_n1[v], src0);
+        out_col8[v] = (c < 4) ? a0 : b0;
+
+        float a1 = __shfl_sync(0xffffffff, in_n0[v], src1);
+        float b1 = __shfl_sync(0xffffffff, in_n1[v], src1);
+        out_col8[v + 4] = (c < 4) ? a1 : b1;
+    }
+}
+
+// Convert logical channels col_base[0..7] per thread back to 2 coalesced 128-bit FP32 stores across an 8-lane octet.
+// Must be called with all 32 warp lanes converged (0xffffffff).
+__device__ __forceinline__ void octet_col8_to_f32_coalesced(
+    const float in_col8[8],
+    float out_n0[4],
+    float out_n1[4],
+    int lane_id
+) {
+    int c = lane_id & 7;
+    int oct_base = lane_id & ~7;
+    int src_lo = oct_base + (c >> 1);
+    int src_hi = src_lo + 4;
+    bool take_hi = ((c & 1) != 0);
+
+    #pragma unroll
+    for (int v = 0; v < 4; ++v) {
+        float p0 = __shfl_sync(0xffffffff, in_col8[v], src_lo);
+        float p1 = __shfl_sync(0xffffffff, in_col8[v + 4], src_lo);
+        out_n0[v] = take_hi ? p1 : p0;
+
+        float q0 = __shfl_sync(0xffffffff, in_col8[v], src_hi);
+        float q1 = __shfl_sync(0xffffffff, in_col8[v + 4], src_hi);
+        out_n1[v] = take_hi ? q1 : q0;
+    }
+}
 #endif
 
 // Type conversion helpers compatible with -D__CUDA_NO_HALF_CONVERSIONS__

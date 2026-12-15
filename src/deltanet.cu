@@ -153,8 +153,8 @@ deltablock_fwd(
             scale, allow_neg_eigval, beta_guard, is_training, output_conv_state
         );
 
-    // 4. Chunk WY Forward & Sequential Scan (R_list overwrites U in-place)
-    auto [Y, U, A_list] = chunk_wy_fwd_with_meta(
+    // 4. Chunk UT Forward & Sequential Scan (R_list overwrites U in-place)
+    auto [Y, U, A_list] = chunk_ut_fwd_with_meta(
         k_h, v_h, b_eff_h, w_h, G_log2_h, meta, chunk_size, is_training
     );
     if (!is_training) {
@@ -456,7 +456,7 @@ deltablock_bwd(
         : at::empty({0}, f_opts);
 
     auto [dk_h, dv_h, db_h, dw_h, dG_h] =
-        chunk_wy_bwd_with_meta(
+        chunk_ut_bwd_with_meta(
             dR_total, R_list, S_list, dS_next_list, A_list,
             k_h, v_h, b_eff_h, w_h, G_log2_h, dk_ext, dG_ext, meta, chunk_size
         );

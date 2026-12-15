@@ -129,8 +129,8 @@ TORCH_LIBRARY(deltanet, m) {
     m.def("proj_conv_prep_bwd(Tensor dq_h, Tensor dk_h, Tensor dv_h, Tensor db_h, Tensor dw_h, Tensor dG_h, Tensor proj, Tensor conv_weight, Tensor A_log, Tensor dt_bias, Tensor? past_conv_state, Tensor q_inv_norm, Tensor k_inv_norm, Tensor cu_seq_lens, Tensor d_proj_inout, int num_q_heads, int num_kv_heads, int d_k=64, int d_v=64, int conv_size=4, int chunk_size=64, float scale=0.125, bool allow_neg_eigval=False, bool has_past_conv_state=False) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
 
     // Core DeltaNet-2 Kernels
-    m.def("chunk_wy_fwd(Tensor k_h, Tensor v_h, Tensor b_eff_h, Tensor w_h, Tensor G_log2_h, Tensor cu_seq_lens, int chunk_size=64, bool is_training=True) -> (Tensor, Tensor, Tensor)");
-    m.def("chunk_wy_bwd(Tensor dR_total, Tensor R_list, Tensor S_list, Tensor dS_next_list, Tensor A_list, Tensor k_h, Tensor v_h, Tensor b_eff_h, Tensor w_h, Tensor G_log2_h, Tensor dk_ext, Tensor dG_ext, Tensor cu_seq_lens, int chunk_size=64) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
+    m.def("chunk_ut_fwd(Tensor k_h, Tensor v_h, Tensor b_eff_h, Tensor w_h, Tensor G_log2_h, Tensor cu_seq_lens, int chunk_size=64, bool is_training=True) -> (Tensor, Tensor, Tensor)");
+    m.def("chunk_ut_bwd(Tensor dR_total, Tensor R_list, Tensor S_list, Tensor dS_next_list, Tensor A_list, Tensor k_h, Tensor v_h, Tensor b_eff_h, Tensor w_h, Tensor G_log2_h, Tensor dk_ext, Tensor dG_ext, Tensor cu_seq_lens, int chunk_size=64) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
     m.def("chunk_scan_fwd(Tensor Y, Tensor U_R, Tensor k_h, Tensor G_log2_h, Tensor? state_old, Tensor cu_seq_lens, int chunk_size=64) -> (Tensor, Tensor, Tensor)");
     m.def("chunk_scan_bwd(Tensor dS_inout, Tensor dR_inout, Tensor Y, Tensor k_h, Tensor G_log2_h, Tensor cu_seq_lens, Tensor? grad_final_states=None, bool has_state_old=False, int chunk_size=64) -> (Tensor, Tensor, Tensor)");
     m.def("output_combine_fwd(Tensor q_h, Tensor k_h, Tensor G_log2_h, Tensor S_list, Tensor R_list, Tensor proj, Tensor o_norm_weight, Tensor cu_seq_lens, int num_q_heads, int num_kv_heads, int d_k=64, int d_v=64, int chunk_size=64, float eps=1e-5, bool is_training=True) -> (Tensor, Tensor, Tensor)");
@@ -154,8 +154,8 @@ TORCH_LIBRARY_IMPL(deltanet, CUDA, m) {
     m.impl("proj_conv_prep_fwd",         &proj_conv_prep_fwd);
     m.impl("proj_conv_prep_bwd",         &proj_conv_prep_bwd_bind);
 
-    m.impl("chunk_wy_fwd",               &chunk_wy_fwd);
-    m.impl("chunk_wy_bwd",               &chunk_wy_bwd);
+    m.impl("chunk_ut_fwd",               &chunk_ut_fwd);
+    m.impl("chunk_ut_bwd",               &chunk_ut_bwd);
     m.impl("chunk_scan_fwd",             &chunk_scan_fwd_bind);
     m.impl("chunk_scan_bwd",             &chunk_scan_bwd_bind);
     m.impl("output_combine_fwd",         &output_combine_fwd);
@@ -222,13 +222,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("scale") = 0.125, py::arg("allow_neg_eigval") = false, py::arg("has_past_conv_state") = false);
 
     // Core DeltaNet-2 Kernels
-    m.def("chunk_wy_fwd", &chunk_wy_fwd,
-          "Chunk WY Forward -> (Y, U, A)",
+    m.def("chunk_ut_fwd", &chunk_ut_fwd,
+          "Chunk UT Forward -> (Y, U, A)",
           py::arg("k_h"), py::arg("v_h"), py::arg("b_eff_h"), py::arg("w_h"), py::arg("G_log2_h"),
           py::arg("cu_seq_lens"), py::arg("chunk_size") = 64, py::arg("is_training") = true);
 
-    m.def("chunk_wy_bwd", &chunk_wy_bwd,
-          "Chunk WY Backward -> (dk_h, dv_h, db_h, dw_h, dG_h)",
+    m.def("chunk_ut_bwd", &chunk_ut_bwd,
+          "Chunk UT Backward -> (dk_h, dv_h, db_h, dw_h, dG_h)",
           py::arg("dR_total"), py::arg("R_list"), py::arg("S_list"), py::arg("dS_next_list"), py::arg("A_list"),
           py::arg("k_h"), py::arg("v_h"), py::arg("b_eff_h"), py::arg("w_h"), py::arg("G_log2_h"),
           py::arg("dk_ext"), py::arg("dG_ext"), py::arg("cu_seq_lens"), py::arg("chunk_size") = 64);

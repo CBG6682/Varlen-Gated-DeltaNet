@@ -182,11 +182,11 @@ proj_conv_prep_bwd_with_meta(
     bool has_past_conv_state
 );
 
-// 3. Chunk WY Forward (src/chunk_wy_fwd.cu)
+// 3. Chunk UT Forward (src/chunk_ut_fwd.cu)
 
 // Outputs: (Y: (H_kv, num_chunks, 64, 64) [FP16], U: (H_kv, num_chunks, 64, 64) [FP16], A: (H_kv, num_chunks, 64, 64) [FP16] or empty)
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
-chunk_wy_fwd(
+chunk_ut_fwd(
     const at::Tensor& k_h,           // (num_kv_heads, total_L, d_k) [FP16] - Normalized Key
     const at::Tensor& v_h,           // (num_kv_heads, total_L, d_v) [FP16] - Activated Value
     const at::Tensor& b_eff_h,       // (num_kv_heads, total_L, d_k) [FP16] - Effective erase gate
@@ -198,7 +198,7 @@ chunk_wy_fwd(
 );
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
-chunk_wy_fwd_with_meta(
+chunk_ut_fwd_with_meta(
     const at::Tensor& k_h,
     const at::Tensor& v_h,
     const at::Tensor& b_eff_h,
@@ -347,16 +347,16 @@ output_combine_bwd_with_meta(
     int64_t chunk_size
 );
 
-// 6. Chunk WY Backward (src/chunk_wy_bwd.cu)
+// 6. Chunk UT Backward (src/chunk_ut_bwd.cu)
 
 // Outputs: (dk_h, dv_h, db_h, dw_h, dG_h [FP32])
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-chunk_wy_bwd(
+chunk_ut_bwd(
     const at::Tensor& dR_total,      // (num_kv_heads, num_chunks, 64, d_v) [FP16] - Total grad dR (= dU)
     const at::Tensor& R_list,        // (num_kv_heads, num_chunks, 64, d_v) [FP16] - Residual matrix R
     const at::Tensor& S_list,        // (num_kv_heads, num_chunks, d_v, d_k) [FP32] - Chunk initial states
     const at::Tensor& dS_next_list,  // (num_kv_heads, num_chunks, d_v, d_k) [FP32] - Grad w.r.t S_{c+1}
-    const at::Tensor& A_list,        // (num_kv_heads, num_chunks, 64, 64) [FP16] - Saved WY inverse A
+    const at::Tensor& A_list,        // (num_kv_heads, num_chunks, 64, 64) [FP16] - Saved UT inverse A
     const at::Tensor& k_h,           // (num_kv_heads, total_L, d_k) [FP16] - Normalized Key
     const at::Tensor& v_h,           // (num_kv_heads, total_L, d_v) [FP16] - Activated Value
     const at::Tensor& b_eff_h,       // (num_kv_heads, total_L, d_k) [FP16] - Effective erase gate
@@ -369,7 +369,7 @@ chunk_wy_bwd(
 );
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-chunk_wy_bwd_with_meta(
+chunk_ut_bwd_with_meta(
     const at::Tensor& dR_total,
     const at::Tensor& R_list,
     const at::Tensor& S_list,
